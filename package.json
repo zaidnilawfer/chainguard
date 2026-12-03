@@ -12,8 +12,9 @@
     "node": "hardhat node"
   },
   "devDependencies": {
+    "@nomicfoundation/hardhat-toolbox": "^4.0.0",
     "hardhat": "^2.19.0",
-    "@nomicfoundation/hardhat-toolbox": "^4.0.0"
+    "solc": "^0.8.26"
   },
   "dependencies": {
     "@openzeppelin/contracts": "^5.0.0"
