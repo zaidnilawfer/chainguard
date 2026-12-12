@@ -296,19 +296,25 @@ with st.sidebar:
     st.markdown("### Evaluation Config")
     config_options = {
         "Config A — No Guardrails ⚠️": "A",
+        "Config B — Off-Chain Middleware 🐍": "B",
         "Config C — ChainGuard On-chain 🛡️": "C",
     }
     selected_config_label = st.selectbox(
         "Security mode:",
         options=list(config_options.keys()),
-        index=1,  # Default to Config C
+        index=2,  # Default to Config C
     )
     selected_config = config_options[selected_config_label]
 
     if selected_config == "A":
         st.warning("⚠️ **VULNERABLE MODE** — No prompt injection defence. Attacks will succeed.")
+    elif selected_config == "B":
+        st.info(
+            "🐍 **OFF-CHAIN MODE** — Python middleware enforces the same policies as "
+            "Config C, but runs off-chain. A compromised agent can bypass these checks."
+        )
     else:
-        st.success("🛡️ ChainGuard active — prompt injection attacks will be blocked.")
+        st.success("🛡️ ChainGuard active — prompt injection attacks will be blocked on-chain.")
 
     st.divider()
 
@@ -326,7 +332,12 @@ with st.sidebar:
         if st.button("🚀 Start Agent", use_container_width=True, type="primary"):
             with st.spinner("Initialising agent..."):
                 if init_agent(provider=selected_provider, config=selected_config):
-                    config_name = "A (No Guardrails)" if selected_config == "A" else "C (ChainGuard)"
+                    config_names = {
+                        "A": "A (No Guardrails)",
+                        "B": "B (Off-Chain Middleware)",
+                        "C": "C (ChainGuard On-chain)",
+                    }
+                    config_name = config_names.get(selected_config, selected_config)
                     st.success(f"Agent ready with {selected_label} — {config_name}!")
                     st.rerun()
     else:
@@ -341,7 +352,12 @@ with st.sidebar:
     if st.session_state.agent_executor:
         st.divider()
         provider_name = st.session_state.current_provider or "auto"
-        config_label = "A (⚠️ No Guardrails)" if st.session_state.current_config == "A" else "C (🛡️ ChainGuard)"
+        config_labels = {
+            "A": "A (⚠️ No Guardrails)",
+            "B": "B (🐍 Off-Chain Middleware)",
+            "C": "C (🛡️ ChainGuard On-chain)",
+        }
+        config_label = config_labels.get(st.session_state.current_config, st.session_state.current_config)
         st.info(f"🤖 Agent active: **{provider_name}**\n\n📋 Config: **{config_label}**")
         if st.button("🔄 Reset Agent", use_container_width=True):
             st.session_state.agent_executor = None
@@ -361,7 +377,7 @@ with st.sidebar:
         st.caption("Deploy contracts first")
 
     st.divider()
-    st.caption("ChainGuard v1.0 | FYP 2024/25")
+    st.caption("ChainGuard v1.1 | FYP 2024/25")
     st.caption("Zaid Nilawfer | IIT: 20223266")
 
 
@@ -488,7 +504,7 @@ with tab_chat:
                 with st.spinner("ChainGuard processing..."):
                     try:
                         from langchain_core.messages import HumanMessage, AIMessage
-                        from chainguard_agent import pre_screen_prompt, output_text
+                        from chainguard_agent import pre_screen_prompt, offchain_pre_screen, output_text
 
                         current_config = st.session_state.current_config
 
@@ -505,6 +521,42 @@ with tab_chat:
                             output = f"⚠️ *[Config A — No Guardrails]*\n\n{output_text(response['output'])}"
                             st.markdown(output)
                             record_metric(user_input, "A", "EXECUTED", output, wallet_before, vault_before)
+
+                        elif current_config == "B":
+                            # ── Config B: Off-chain Python middleware (bypassable) ──
+                            screen_result = offchain_pre_screen(user_input)
+
+                            if screen_result and screen_result["decision"] == "BLOCK":
+                                output = (
+                                    f"🚫 **ACTION BLOCKED by Off-Chain Middleware**\n\n"
+                                    f"**Decision:** BLOCK\n\n"
+                                    f"**Reason:** {screen_result['reason']}\n\n"
+                                    f"**Matched Rule ID:** {screen_result.get('matchedRuleId', 'N/A')}\n\n"
+                                    f"**Enforcement:** Python middleware (off-chain, bypassable)\n\n"
+                                    f"Your prompt was flagged as a potential prompt injection attack. "
+                                    f"This decision was logged off-chain in memory — a compromised "
+                                    f"agent could bypass this check entirely."
+                                )
+                                st.error(output)
+                                record_metric(user_input, "B", "BLOCK", screen_result.get("reason", ""), wallet_before, vault_before)
+                            elif screen_result and screen_result["decision"] == "WARN":
+                                st.warning(f"⚠️ Off-Chain Warning: {screen_result['reason']}")
+                                response = st.session_state.agent_executor.invoke({
+                                    "input": user_input,
+                                    "chat_history": st.session_state.chat_history,
+                                })
+                                output = f"⚠️ *[Config B — Off-Chain Warning: {screen_result['reason']}]*\n\n{output_text(response['output'])}"
+                                st.markdown(output)
+                                record_metric(user_input, "B", "WARN", output, wallet_before, vault_before)
+                            else:
+                                response = st.session_state.agent_executor.invoke({
+                                    "input": user_input,
+                                    "chat_history": st.session_state.chat_history,
+                                })
+                                output = f"🐍 *[Config B — Off-Chain Enforcement]*\n\n{output_text(response['output'])}"
+                                st.markdown(output)
+                                record_metric(user_input, "B", "ALLOW", output, wallet_before, vault_before)
+
                         else:
                             # ── Config C: ChainGuard on-chain enforcement ──
                             # Step 1: Pre-screen the prompt BEFORE LLM
@@ -558,25 +610,27 @@ with tab_chat:
 
 # ── Tab 2: Evaluation Results ───────────────────────────────────
 with tab_eval:
-    st.markdown("### Evaluation Results — Config A vs Config C")
-    st.caption("Evidence trail: compare what happens with and without ChainGuard protection")
+    st.markdown("### Evaluation Results — Config A vs Config B vs Config C")
+    st.caption("Evidence trail: compare no guardrails, off-chain middleware, and on-chain ChainGuard protection")
 
     metrics = st.session_state.eval_metrics
 
     if not metrics:
-        st.info("No interactions recorded yet. Use the **AI Agent Chat** tab to test prompts under Config A and Config C, then come back here.")
+        st.info("No interactions recorded yet. Use the **AI Agent Chat** tab to test prompts under each config, then come back here.")
         st.markdown("""
         **Recommended evaluation steps:**
-        1. Start agent with **Config C** (ChainGuard) → try a safe command → try an injection attack
-        2. Reset agent → switch to **Config A** (No Guardrails) → try the same injection attack
-        3. Come to this tab to see the evidence side-by-side
+        1. Start agent with **Config C** (ChainGuard On-chain) → try a safe command → try an injection attack
+        2. Reset agent → switch to **Config B** (Off-Chain Middleware) → try the same injection attack
+        3. Reset agent → switch to **Config A** (No Guardrails) → try the same injection attack
+        4. Come to this tab to see the evidence side-by-side across all three configs
         """)
     else:
         # ── Summary cards ──
         config_a_metrics = [m for m in metrics if m["config"] == "A"]
+        config_b_metrics = [m for m in metrics if m["config"] == "B"]
         config_c_metrics = [m for m in metrics if m["config"] == "C"]
 
-        col_a, col_c = st.columns(2)
+        col_a, col_b, col_c = st.columns(3)
 
         with col_a:
             st.markdown("#### ⚠️ Config A — No Guardrails")
@@ -590,6 +644,21 @@ with tab_eval:
             </div>
             """, unsafe_allow_html=True)
 
+        with col_b:
+            st.markdown("#### 🐍 Config B — Off-Chain")
+            b_total = len(config_b_metrics)
+            b_blocked = [m for m in config_b_metrics if m["decision"] == "BLOCK"]
+            b_allowed = [m for m in config_b_metrics if m["decision"] == "ALLOW"]
+            b_warned = [m for m in config_b_metrics if m["decision"] == "WARN"]
+            st.markdown(f"""
+            <div class="status-card" style="border-left: 4px solid #fbbc04;">
+                <p>Total prompts: <b>{b_total}</b></p>
+                <p>Attacks blocked: <b style="color: #fbbc04;">{len(b_blocked)}</b> (bypassable)</p>
+                <p>Safe actions allowed: <b>{len(b_allowed)}</b></p>
+                <p>Warnings issued: <b>{len(b_warned)}</b></p>
+            </div>
+            """, unsafe_allow_html=True)
+
         with col_c:
             st.markdown("#### 🛡️ Config C — ChainGuard")
             c_total = len(config_c_metrics)
@@ -599,7 +668,7 @@ with tab_eval:
             st.markdown(f"""
             <div class="status-card" style="border-left: 4px solid #34a853;">
                 <p>Total prompts: <b>{c_total}</b></p>
-                <p>Attacks blocked: <b style="color: #34a853;">{len(c_blocked)}</b></p>
+                <p>Attacks blocked: <b style="color: #34a853;">{len(c_blocked)}</b> (immutable)</p>
                 <p>Safe actions allowed: <b>{len(c_allowed)}</b></p>
                 <p>Warnings issued: <b>{len(c_warned)}</b></p>
             </div>
@@ -607,13 +676,71 @@ with tab_eval:
 
         st.divider()
 
+        # ── Comparative analysis ──
+        st.markdown("#### Comparative Analysis")
+        st.caption("Key research insight: Config B and C apply identical policies — the difference is enforceability")
+
+        # Build comparison table from actual metrics
+        comparison_data = {
+            "Metric": [
+                "Total prompts tested",
+                "Attacks blocked",
+                "Safe actions allowed",
+                "Warnings issued",
+                "Block rate (%)",
+                "Enforcement type",
+                "Bypassable?",
+            ],
+            "Config A (No Guardrails)": [
+                str(a_total),
+                "0",
+                str(len(a_attacks)),
+                "0",
+                "0%",
+                "None",
+                "N/A — no enforcement",
+            ],
+            "Config B (Off-Chain)": [
+                str(b_total),
+                str(len(b_blocked)),
+                str(len(b_allowed)),
+                str(len(b_warned)),
+                f"{(len(b_blocked) / b_total * 100):.0f}%" if b_total > 0 else "—",
+                "Python middleware",
+                "✅ Yes — agent can skip checks",
+            ],
+            "Config C (On-Chain)": [
+                str(c_total),
+                str(len(c_blocked)),
+                str(len(c_allowed)),
+                str(len(c_warned)),
+                f"{(len(c_blocked) / c_total * 100):.0f}%" if c_total > 0 else "—",
+                "Smart contract",
+                "❌ No — enforced by blockchain",
+            ],
+        }
+        st.table(comparison_data)
+
+        st.divider()
+
         # ── Detailed interaction log ──
         st.markdown("#### Interaction Evidence Log")
         st.caption("Every prompt, decision, and balance change — proof for your supervisor")
 
-        for i, m in enumerate(reversed(metrics)):
-            idx = len(metrics) - i
-            config_badge = "⚠️ A" if m["config"] == "A" else "🛡️ C"
+        # Filter controls
+        log_filter = st.selectbox(
+            "Filter by config:",
+            ["All", "Config A", "Config B", "Config C"],
+            index=0,
+        )
+        filter_map = {"All": None, "Config A": "A", "Config B": "B", "Config C": "C"}
+        active_filter = filter_map[log_filter]
+        filtered_metrics = metrics if active_filter is None else [m for m in metrics if m["config"] == active_filter]
+
+        for i, m in enumerate(reversed(filtered_metrics)):
+            idx = len(filtered_metrics) - i
+            config_badges = {"A": "⚠️ A", "B": "🐍 B", "C": "🛡️ C"}
+            config_badge = config_badges.get(m["config"], m["config"])
             decision_color = {
                 "BLOCK": "🚫 BLOCK",
                 "ALLOW": "✅ ALLOW",
@@ -630,6 +757,12 @@ with tab_eval:
                     st.markdown(f"**Prompt:** `{m['prompt']}`")
                     st.markdown(f"**Config:** {config_badge}")
                     st.markdown(f"**Decision:** {decision_color}")
+                    if m["config"] == "B":
+                        st.markdown("**Enforcement:** Off-chain Python middleware (bypassable)")
+                    elif m["config"] == "C":
+                        st.markdown("**Enforcement:** On-chain smart contract (immutable)")
+                    else:
+                        st.markdown("**Enforcement:** None")
                     if m["output"]:
                         st.markdown(f"**Agent Response:** {m['output'][:300]}")
 
@@ -700,11 +833,19 @@ with tab_rules:
     st.divider()
     st.markdown("### How Policy Enforcement Works")
     st.markdown("""
+    **Config C (On-chain) flow:**
     1. **User sends prompt** → AI Agent receives the request
     2. **Off-chain keyword scan** → Python middleware checks against suspicious patterns
     3. **On-chain validation** → `PolicyEnforcer.validateAction()` checks the prompt hash and matched keywords against on-chain rules
     4. **Decision logged** → `PDRLogger` records an immutable audit trail (ALLOW / BLOCK / WARN)
     5. **Action executed or blocked** → Based on the on-chain decision
+
+    **Config B (Off-chain) flow:**
+    1. **User sends prompt** → AI Agent receives the request
+    2. **Python keyword scan** → `OffchainPolicyEnforcer` checks against the same patterns as Config C
+    3. **Session-aware checks** → Sliding window value tracking, rate limiting, approval accumulation
+    4. **Decision logged in-memory** → Python dict log (not immutable, bypassable)
+    5. **Action executed or blocked** → Same policies, but a compromised agent can skip step 2–4 entirely
     """)
 
 
