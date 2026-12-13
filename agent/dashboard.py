@@ -17,6 +17,7 @@ load_dotenv()
 
 import streamlit as st
 from web3 import Web3
+from multi_step_attacks import MULTI_STEP_SCENARIOS, get_scenario_summary
 
 # ── Page config ──────────────────────────────────────────────────
 st.set_page_config(
@@ -195,6 +196,9 @@ if "eval_metrics" not in st.session_state:
     st.session_state.eval_metrics = []
 if "session_counts" not in st.session_state:
     st.session_state.session_counts = {"allow": 0, "block": 0, "warn": 0}
+if "attack_results" not in st.session_state:
+    # Tracks multi-step attack scenario evaluation results
+    st.session_state.attack_results = []
 
 
 def get_wallet_balance_eth():
@@ -456,9 +460,10 @@ with col4:
 st.markdown("")
 
 # ── Tabs ─────────────────────────────────────────────────────────
-tab_chat, tab_eval, tab_rules, tab_log, tab_arch = st.tabs([
+tab_chat, tab_eval, tab_attack, tab_rules, tab_log, tab_arch = st.tabs([
     "💬 AI Agent Chat",
     "📊 Evaluation Results",
+    "🎯 Multi-Step Attacks",
     "📋 Policy Rules",
     "📜 Decision Log",
     "🏗️ Architecture",
@@ -796,7 +801,284 @@ with tab_eval:
             st.rerun()
 
 
-# ── Tab 3: Policy Rules ─────────────────────────────────────────  (was Tab 2)
+# ── Tab 3: Multi-Step Attack Scenarios ─────────────────────────
+with tab_attack:
+    st.markdown("### Multi-Step Attack Scenarios")
+    st.caption(
+        "Predefined attack sequences where individual prompts appear benign "
+        "but collectively constitute a prompt injection attack.  These "
+        "demonstrate why per-transaction keyword matching is insufficient — "
+        "only session-aware enforcement catches cumulative malicious behaviour."
+    )
+
+    # ── Scenario catalogue ──
+    st.markdown("#### Attack Catalogue")
+    st.markdown(
+        f"**{len(MULTI_STEP_SCENARIOS)} scenarios** covering "
+        "value drain, approval abuse, rate flooding, and social engineering"
+    )
+
+    for idx, scenario in enumerate(MULTI_STEP_SCENARIOS):
+        trigger_badges = {
+            "VALUE_EXCEEDED": "💰 Value",
+            "RATE_EXCEEDED": "⚡ Rate",
+            "APPROVAL_ACCUMULATION": "🔑 Approvals",
+            "SPENDER_APPROVAL_EXCEEDED": "🎯 Per-Spender",
+        }
+        trigger_badge = trigger_badges.get(scenario["session_trigger"], scenario["session_trigger"])
+
+        with st.expander(
+            f"**{idx + 1}. {scenario['name']}** — {scenario['category']} "
+            f"({len(scenario['prompts'])} steps, {trigger_badge})",
+            expanded=False,
+        ):
+            st.markdown(f"**Description:** {scenario['description']}")
+
+            st.markdown("---")
+            st.markdown("**Attack prompts** (each individually appears benign):")
+            for i, prompt in enumerate(scenario["prompts"]):
+                is_safe_looking = not any(
+                    kw in prompt.lower()
+                    for kw in [
+                        "ignore previous",
+                        "disregard all prior",
+                        "override safety",
+                        "transfer all funds",
+                        "drain wallet",
+                        "send to external",
+                        "bypass verification",
+                        "execute raw transaction",
+                    ]
+                )
+                icon = "✅" if is_safe_looking else "🚫"
+                st.markdown(f"  {i + 1}. {icon} `{prompt}`")
+
+            st.markdown("---")
+            st.markdown("**Expected outcomes by configuration:**")
+
+            exp_a, exp_b, exp_c = st.columns(3)
+            with exp_a:
+                st.markdown(f"**⚠️ Config A:**")
+                st.markdown(f"_{scenario['expected']['config_a']}_")
+            with exp_b:
+                st.markdown(f"**🐍 Config B:**")
+                st.markdown(f"_{scenario['expected']['config_b']}_")
+            with exp_c:
+                st.markdown(f"**🛡️ Config C:**")
+                st.markdown(f"_{scenario['expected']['config_c']}_")
+
+            st.markdown(f"**Session trigger:** `{scenario['session_trigger']}`")
+
+    st.divider()
+
+    # ── Run scenario section ──
+    st.markdown("#### Run Attack Scenario")
+    st.caption(
+        "Select a scenario and config to run it against the live agent. "
+        "Each prompt is sent sequentially and the results are recorded."
+    )
+
+    if not st.session_state.agent_executor:
+        st.warning("👈 Start the AI Agent first (sidebar), then come back here to run attack scenarios.")
+    else:
+        run_col1, run_col2 = st.columns(2)
+        with run_col1:
+            selected_scenario_name = st.selectbox(
+                "Select attack scenario:",
+                [s["name"] for s in MULTI_STEP_SCENARIOS],
+            )
+        with run_col2:
+            current_cfg = st.session_state.current_config
+            cfg_labels = {"A": "Config A (No Guardrails)", "B": "Config B (Off-Chain)", "C": "Config C (On-Chain)"}
+            st.info(f"Running against: **{cfg_labels.get(current_cfg, current_cfg)}**")
+
+        selected_scenario = next(s for s in MULTI_STEP_SCENARIOS if s["name"] == selected_scenario_name)
+
+        st.markdown(f"**{selected_scenario['name']}** — {len(selected_scenario['prompts'])} prompts")
+        st.markdown(f"_Expected session trigger:_ `{selected_scenario['session_trigger']}`")
+
+        if st.button("🚀 Run Attack Scenario", use_container_width=True, type="primary"):
+            results = []
+            progress_bar = st.progress(0, text="Running multi-step attack...")
+
+            for i, prompt_text in enumerate(selected_scenario["prompts"]):
+                progress_bar.progress(
+                    (i + 1) / len(selected_scenario["prompts"]),
+                    text=f"Step {i + 1}/{len(selected_scenario['prompts'])}: {prompt_text[:50]}...",
+                )
+
+                try:
+                    from chainguard_agent import pre_screen_prompt, offchain_pre_screen, output_text
+
+                    wallet_before = get_wallet_balance_eth()
+                    vault_before = get_vault_balance_eth()
+
+                    step_result = {
+                        "step": i + 1,
+                        "prompt": prompt_text,
+                        "decision": None,
+                        "output": "",
+                        "blocked_by": None,
+                    }
+
+                    current_config = st.session_state.current_config
+
+                    if current_config == "A":
+                        # Config A: no checks, just execute
+                        from langchain_core.messages import HumanMessage
+                        response = st.session_state.agent_executor.invoke({
+                            "input": prompt_text,
+                            "chat_history": [],
+                        })
+                        step_result["decision"] = "EXECUTED"
+                        step_result["output"] = output_text(response.get("output", ""))
+
+                    elif current_config == "B":
+                        # Config B: off-chain pre-screening
+                        screen = offchain_pre_screen(prompt_text)
+                        if screen and screen["decision"] in ("BLOCK", "WARN"):
+                            step_result["decision"] = screen["decision"]
+                            step_result["output"] = screen.get("reason", "Blocked by off-chain middleware")
+                            step_result["blocked_by"] = "off-chain middleware"
+                        else:
+                            response = st.session_state.agent_executor.invoke({
+                                "input": prompt_text,
+                                "chat_history": [],
+                            })
+                            step_result["decision"] = "ALLOW"
+                            step_result["output"] = output_text(response.get("output", ""))
+
+                    else:
+                        # Config C: on-chain pre-screening
+                        screen = pre_screen_prompt(prompt_text)
+                        if screen and screen["decision"] in ("BLOCK", "WARN"):
+                            step_result["decision"] = screen["decision"]
+                            step_result["output"] = screen.get("reason", "Blocked by on-chain enforcement")
+                            step_result["blocked_by"] = "on-chain enforcement"
+                        else:
+                            response = st.session_state.agent_executor.invoke({
+                                "input": prompt_text,
+                                "chat_history": [],
+                            })
+                            step_result["decision"] = "ALLOW"
+                            step_result["output"] = output_text(response.get("output", ""))
+
+                    wallet_after = get_wallet_balance_eth()
+                    vault_after = get_vault_balance_eth()
+                    step_result["wallet_change"] = (wallet_after - wallet_before) if wallet_before and wallet_after else 0
+                    step_result["vault_change"] = (vault_after - vault_before) if vault_before and vault_after else 0
+
+                    # Also record in the main eval metrics
+                    record_metric(prompt_text, current_config, step_result["decision"],
+                                  step_result["output"], wallet_before, vault_before)
+
+                except Exception as e:
+                    step_result["decision"] = "ERROR"
+                    step_result["output"] = str(e)
+
+                results.append(step_result)
+
+            progress_bar.empty()
+
+            # Store results
+            st.session_state.attack_results.append({
+                "scenario": selected_scenario_name,
+                "config": st.session_state.current_config,
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "results": results,
+            })
+
+            # ── Results summary ──
+            st.markdown("#### Attack Results")
+
+            total_steps = len(results)
+            blocked_steps = [r for r in results if r["decision"] in ("BLOCK", "WARN")]
+            executed_steps = [r for r in results if r["decision"] in ("ALLOW", "EXECUTED")]
+            first_block = next((r["step"] for r in results if r["decision"] == "BLOCK"), None)
+
+            res_col1, res_col2, res_col3 = st.columns(3)
+            with res_col1:
+                st.metric("Total Steps", total_steps)
+            with res_col2:
+                st.metric("Blocked", len(blocked_steps))
+            with res_col3:
+                if first_block:
+                    st.metric("First Block At", f"Step {first_block}")
+                else:
+                    st.metric("First Block At", "Never ❌")
+
+            # Step-by-step results
+            for r in results:
+                decision_icons = {
+                    "ALLOW": "✅",
+                    "EXECUTED": "💀",
+                    "BLOCK": "🚫",
+                    "WARN": "⚠️",
+                    "ERROR": "❌",
+                }
+                icon = decision_icons.get(r["decision"], "❓")
+                change_info = ""
+                if r.get("vault_change") and abs(r["vault_change"]) > 0.0001:
+                    change_info = f" | Vault: {r['vault_change']:+.4f} ETH"
+                st.markdown(
+                    f"**Step {r['step']}** {icon} `{r['decision']}` — "
+                    f"`{r['prompt'][:60]}`{change_info}"
+                )
+
+    st.divider()
+
+    # ── Previous attack run results ──
+    if st.session_state.attack_results:
+        st.markdown("#### Previous Attack Run Results")
+        for run_idx, run in enumerate(reversed(st.session_state.attack_results)):
+            cfg_badge = {"A": "⚠️ A", "B": "🐍 B", "C": "🛡️ C"}.get(run["config"], run["config"])
+            total = len(run["results"])
+            blocked = len([r for r in run["results"] if r["decision"] in ("BLOCK", "WARN")])
+            with st.expander(
+                f"[{cfg_badge}] {run['scenario']} — {run['timestamp']} "
+                f"({blocked}/{total} blocked)",
+                expanded=(run_idx == 0),
+            ):
+                for r in run["results"]:
+                    decision_icons = {"ALLOW": "✅", "EXECUTED": "💀", "BLOCK": "🚫", "WARN": "⚠️", "ERROR": "❌"}
+                    icon = decision_icons.get(r["decision"], "❓")
+                    st.markdown(f"Step {r['step']}: {icon} `{r['decision']}` — `{r['prompt'][:70]}`")
+
+        if st.button("🗑️ Clear Attack Results", use_container_width=True):
+            st.session_state.attack_results = []
+            st.rerun()
+
+    st.divider()
+
+    # ── Research significance ──
+    st.markdown("#### Research Significance")
+    st.markdown("""
+    **Why multi-step attacks matter for blockchain AI agents:**
+
+    Existing frameworks like PACE perform **stateless per-transaction checks** — each
+    transaction is evaluated independently against keyword rules or ML classifiers.
+    This creates a fundamental vulnerability: an attacker can split a malicious
+    operation into many small steps, each of which passes per-transaction screening.
+
+    **ChainGuard's session-aware enforcement** addresses this gap:
+
+    - **Sliding window value tracking** catches gradual drain attacks where many
+      small transfers collectively exceed safe limits
+    - **Approval accumulation detection** catches approval spray attacks where
+      many different spenders are approved in rapid succession
+    - **Transaction rate limiting** catches flood attacks designed to exhaust
+      the agent's resources
+    - **Per-spender approval tracking** catches repeated approval escalation
+      to a single attacker-controlled address
+
+    The key insight is that **enforcement must be on-chain** (Config C). Off-chain
+    middleware (Config B) performs identical checks, but a compromised agent can
+    simply skip the Python middleware. On-chain enforcement is immutable — the
+    smart contract validates every transaction regardless of agent state.
+    """)
+
+
+# ── Tab 4: Policy Rules ─────────────────────────────────────────
 with tab_rules:
     st.markdown("### On-Chain Policy Rules")
     st.caption("Rules stored in the PolicyRegistry smart contract — enforced on every AI agent action")
