@@ -30,33 +30,58 @@ contract PolicyEnforcer is Ownable {
     // ──────────────────────────────────────────────
     //  Types
     // ──────────────────────────────────────────────
+    /// @notice Possible outcomes of a policy validation check.
     enum Decision { ALLOW, BLOCK, WARN }
 
+    /// @notice Encapsulates the full result of a validation check.
     struct ValidationResult {
-        Decision decision;
-        uint256  matchedRuleId;   // 0 if none
-        uint256  classifierScore; // 0 if not used
-        string   reason;
+        Decision decision;         /// @dev The enforcement decision taken.
+        uint256  matchedRuleId;    /// @dev PolicyRegistry rule ID that triggered (0 if none).
+        uint256  classifierScore;  /// @dev ML classifier confidence (0-100, 0 if not used).
+        string   reason;           /// @dev Human-readable explanation for audit and display.
     }
 
     // ──────────────────────────────────────────────
     //  State
     // ──────────────────────────────────────────────
+    /// @notice Reference to the on-chain rule store.
     PolicyRegistry public registry;
+
+    /// @notice Reference to the immutable audit log.
     PDRLogger      public logger;
+
+    /// @notice Reference to the session-aware behaviour tracker.
     SessionTracker public sessionTracker;
 
-    uint256 public mlThreshold;        // classifier score threshold (0-100)
-    bool    public mlEnabled;          // Config D toggle
-    bool    public sessionCheckEnabled; // session-aware enforcement toggle
+    /// @notice ML classifier score threshold (0-100). Scores >= this value
+    ///         trigger a BLOCK when `mlEnabled` is true (Config D).
+    uint256 public mlThreshold;
 
+    /// @notice Whether the ML classifier pathway is active (Config D toggle).
+    bool    public mlEnabled;
+
+    /// @notice Whether cumulative session checks are active (Config C toggle).
+    bool    public sessionCheckEnabled;
+
+    /// @notice Cumulative count of all validation calls processed.
     uint256 public totalChecks;
+
+    /// @notice Cumulative count of actions that were blocked.
     uint256 public totalBlocks;
-    uint256 public totalSessionBlocks; // blocks triggered by session checks
+
+    /// @notice Subset of `totalBlocks` that were triggered by session-aware
+    ///         checks rather than per-transaction keyword or ML checks.
+    uint256 public totalSessionBlocks;
 
     // ──────────────────────────────────────────────
     //  Events
     // ──────────────────────────────────────────────
+    /// @notice Emitted for every validation, regardless of outcome.
+    /// @param agent           The AI agent address being validated.
+    /// @param decision        The enforcement decision (ALLOW, BLOCK, WARN).
+    /// @param matchedRuleId   PolicyRegistry rule ID that matched (0 if none).
+    /// @param classifierScore ML classifier confidence score (0-100).
+    /// @param reason          Human-readable explanation.
     event ActionValidated(
         address indexed agent,
         Decision decision,
@@ -65,6 +90,11 @@ contract PolicyEnforcer is Ownable {
         string  reason
     );
 
+    /// @notice Emitted when a session-aware check triggers a BLOCK.
+    /// @param agent         The agent whose cumulative behaviour violated a limit.
+    /// @param violationType The specific session limit that was exceeded.
+    /// @param currentValue  The agent's current counter value that exceeded the limit.
+    /// @param limitValue    The configured threshold that was breached.
     event SessionCheckTriggered(
         address indexed agent,
         SessionTracker.ViolationType violationType,
@@ -75,6 +105,14 @@ contract PolicyEnforcer is Ownable {
     // ──────────────────────────────────────────────
     //  Constructor
     // ──────────────────────────────────────────────
+    /**
+     * @notice Deploy the PolicyEnforcer with references to the registry and logger.
+     * @dev Session-aware enforcement and ML classification are disabled by
+     *      default and must be toggled on after the SessionTracker is deployed.
+     * @param _registry    Address of the deployed PolicyRegistry contract.
+     * @param _logger      Address of the deployed PDRLogger contract.
+     * @param _mlThreshold Initial ML classifier threshold (0-100).
+     */
     constructor(
         address _registry,
         address _logger,
@@ -91,11 +129,20 @@ contract PolicyEnforcer is Ownable {
     //  Config setters
     // ──────────────────────────────────────────────
 
+    /**
+     * @notice Update the ML classifier confidence threshold.
+     * @dev Only meaningful when `mlEnabled` is true (Config D).
+     * @param _t New threshold value, must be in range [0, 100].
+     */
     function setMLThreshold(uint256 _t) external onlyOwner {
         require(_t <= 100, "Threshold must be 0-100");
         mlThreshold = _t;
     }
 
+    /**
+     * @notice Enable or disable ML classifier-based blocking (Config D).
+     * @param _enabled `true` to activate classifier checks.
+     */
     function toggleML(bool _enabled) external onlyOwner {
         mlEnabled = _enabled;
     }
@@ -343,6 +390,16 @@ contract PolicyEnforcer is Ownable {
     //  Internal helpers
     // ──────────────────────────────────────────────
 
+    /**
+     * @dev Persist the validation result to the PDRLogger and emit the
+     *      `ActionValidated` event in a single helper to avoid duplication
+     *      across the two public validation entry points.
+     * @param _agent      The AI agent address.
+     * @param _result     The computed validation result.
+     * @param _actionType Human-readable action label.
+     * @param _target     Target DeFi contract address.
+     * @param _promptHash Keccak-256 hash of the original prompt.
+     */
     function _logAndEmit(
         address _agent,
         ValidationResult memory _result,

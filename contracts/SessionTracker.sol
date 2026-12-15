@@ -64,38 +64,62 @@ contract SessionTracker is Ownable {
     //  State
     // ──────────────────────────────────────────────
 
-    /// @notice Per-agent session window data
+    /// @notice Per-agent sliding window data (value, tx count, approval count).
     mapping(address => SessionWindow) public sessions;
 
-    /// @notice Per-agent, per-spender approval count within the window
+    /// @notice Per-agent, per-spender approval count within the current window.
+    /// @dev Used to detect per-spender unlimited-approval attacks.
     mapping(address => mapping(address => uint256)) public approvalsBySpender;
 
-    /// @notice Tracks which spenders an agent has approved in the current window
+    /// @notice Internal list of spender addresses per agent, used to clear
+    ///         `approvalsBySpender` when the window resets.
     mapping(address => address[]) internal _agentSpenders;
 
-    /// @notice Global session limits (configurable by owner)
+    /// @notice Global session limits (configurable by the contract owner).
     SessionLimits public limits;
 
-    /// @notice Contracts allowed to call recording functions
+    /// @notice Addresses permitted to call `recordAndCheck` (typically PolicyEnforcer).
     mapping(address => bool) public authorisedCallers;
 
     // ──────────────────────────────────────────────
     //  Events
     // ──────────────────────────────────────────────
 
+    /// @notice Emitted when an agent's sliding window is reset (expired or first use).
+    /// @param agent          The agent whose window was reset.
+    /// @param newWindowStart The timestamp marking the start of the new window.
     event SessionWindowReset(address indexed agent, uint256 newWindowStart);
+
+    /// @notice Emitted for every transaction recorded against an agent's session.
+    /// @param agent      The AI agent address.
+    /// @param value      Transaction value in wei.
+    /// @param isApproval Whether this transaction is an ERC-20 approve() call.
+    /// @param spender    The spender address (zero if not an approval).
     event TransactionRecorded(
         address indexed agent,
         uint256 value,
         bool    isApproval,
         address spender
     );
+
+    /// @notice Emitted when an agent's cumulative behaviour exceeds a session limit.
+    /// @param agent         The agent that violated a limit.
+    /// @param violationType Which of the four session limits was breached.
+    /// @param currentValue  The agent's current counter value.
+    /// @param limitValue    The configured threshold that was exceeded.
     event SessionViolation(
         address indexed agent,
         ViolationType   violationType,
         uint256         currentValue,
         uint256         limitValue
     );
+
+    /// @notice Emitted when the owner updates the global session limits.
+    /// @param windowDuration  New sliding window length in seconds.
+    /// @param maxValue        New max cumulative value per window.
+    /// @param maxTx           New max transaction count per window.
+    /// @param maxApprovals    New max total approve() calls per window.
+    /// @param maxPerSpender   New max approve() calls per spender per window.
     event LimitsUpdated(
         uint256 windowDuration,
         uint256 maxValue,
@@ -103,7 +127,13 @@ contract SessionTracker is Ownable {
         uint256 maxApprovals,
         uint256 maxPerSpender
     );
+
+    /// @notice Emitted when a new caller is granted recording access.
+    /// @param caller The address that was authorised.
     event CallerAuthorised(address indexed caller);
+
+    /// @notice Emitted when a caller's recording access is revoked.
+    /// @param caller The address that was revoked.
     event CallerRevoked(address indexed caller);
 
     // ──────────────────────────────────────────────
@@ -147,16 +177,35 @@ contract SessionTracker is Ownable {
     //  Admin
     // ──────────────────────────────────────────────
 
+    /**
+     * @notice Grant an address permission to record transactions.
+     * @dev Typically called once to authorise the PolicyEnforcer contract.
+     * @param _caller The address to authorise.
+     */
     function authoriseCaller(address _caller) external onlyOwner {
         authorisedCallers[_caller] = true;
         emit CallerAuthorised(_caller);
     }
 
+    /**
+     * @notice Revoke an address's permission to record transactions.
+     * @param _caller The address to revoke.
+     */
     function revokeCaller(address _caller) external onlyOwner {
         authorisedCallers[_caller] = false;
         emit CallerRevoked(_caller);
     }
 
+    /**
+     * @notice Update all session limits at once.
+     * @dev Existing agent windows are not retroactively recalculated; new
+     *      limits apply from the next `recordAndCheck` call.
+     * @param _windowDuration        New sliding window length in seconds.
+     * @param _maxValuePerWindow     New max cumulative value (wei) per window.
+     * @param _maxTxPerWindow        New max transactions per window.
+     * @param _maxApprovalsPerWindow New max total approve() calls per window.
+     * @param _maxApprovalPerSpender New max approve() calls per spender per window.
+     */
     function updateLimits(
         uint256 _windowDuration,
         uint256 _maxValuePerWindow,
@@ -313,6 +362,11 @@ contract SessionTracker is Ownable {
     //  Internal helpers
     // ──────────────────────────────────────────────
 
+    /**
+     * @dev Reset an agent's sliding window to the current block timestamp,
+     *      zeroing all counters and clearing per-spender approval tracking.
+     * @param _agent The agent whose window is being reset.
+     */
     function _resetWindow(address _agent) internal {
         SessionWindow storage session = sessions[_agent];
         session.windowStart     = block.timestamp;
@@ -330,6 +384,14 @@ contract SessionTracker is Ownable {
         emit SessionWindowReset(_agent, block.timestamp);
     }
 
+    /**
+     * @dev Check all four session limits for an agent and return the first
+     *      violation found (priority: value > rate > approvals > per-spender).
+     * @param _agent      The agent to check.
+     * @param _spender    The spender address (only relevant for per-spender check).
+     * @param _isApproval Whether the current transaction is an approve() call.
+     * @return result The check outcome, with `violated == true` if any limit is exceeded.
+     */
     function _checkLimits(
         address _agent,
         address _spender,
