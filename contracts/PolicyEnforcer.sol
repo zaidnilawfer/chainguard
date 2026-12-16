@@ -2,6 +2,7 @@
 pragma solidity ^0.8.26;
 
 import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/utils/Pausable.sol";
 import "./PolicyRegistry.sol";
 import "./PDRLogger.sol";
 import "./SessionTracker.sol";
@@ -25,8 +26,15 @@ import "./SessionTracker.sol";
  *         In Config D (Hybrid) the off-chain ML classifier pre-screens
  *         prompts and passes a `classifierScore` (0-100) alongside the
  *         action.  A score >= mlThreshold also triggers a block.
+ *
+ *         **Emergency controls**:
+ *         The contract inherits OpenZeppelin's `Pausable`, allowing the
+ *         owner to halt all validation (and therefore all agent actions)
+ *         in an emergency.  Individual agents can also be frozen without
+ *         pausing the whole system — useful when a single agent is
+ *         compromised but others are operating normally.
  */
-contract PolicyEnforcer is Ownable {
+contract PolicyEnforcer is Ownable, Pausable {
     // ──────────────────────────────────────────────
     //  Types
     // ──────────────────────────────────────────────
@@ -73,6 +81,14 @@ contract PolicyEnforcer is Ownable {
     ///         checks rather than per-transaction keyword or ML checks.
     uint256 public totalSessionBlocks;
 
+    /// @notice Agents that have been emergency-frozen by the owner.
+    ///         A frozen agent's actions are unconditionally blocked without
+    ///         checking policies or session state.
+    mapping(address => bool) public frozenAgents;
+
+    /// @notice Count of blocks triggered by the agent-freeze mechanism.
+    uint256 public totalFreezeBlocks;
+
     // ──────────────────────────────────────────────
     //  Events
     // ──────────────────────────────────────────────
@@ -101,6 +117,23 @@ contract PolicyEnforcer is Ownable {
         uint256 currentValue,
         uint256 limitValue
     );
+
+    /// @notice Emitted when the owner freezes a compromised agent.
+    /// @param agent  The agent address that was frozen.
+    /// @param reason Human-readable reason for the freeze.
+    event AgentFrozen(address indexed agent, string reason);
+
+    /// @notice Emitted when the owner unfreezes a previously frozen agent.
+    /// @param agent The agent address that was unfrozen.
+    event AgentUnfrozen(address indexed agent);
+
+    /// @notice Emitted when the entire system is emergency-paused.
+    /// @param by The address that triggered the pause.
+    event EmergencyPaused(address indexed by);
+
+    /// @notice Emitted when the system is unpaused after an emergency.
+    /// @param by The address that lifted the pause.
+    event EmergencyUnpaused(address indexed by);
 
     // ──────────────────────────────────────────────
     //  Constructor
@@ -163,6 +196,52 @@ contract PolicyEnforcer is Ownable {
     }
 
     // ──────────────────────────────────────────────
+    //  Emergency controls
+    // ──────────────────────────────────────────────
+
+    /**
+     * @notice Freeze a specific agent, blocking all its actions immediately.
+     * @dev Use when a single agent is compromised but the rest of the system
+     *      should continue operating normally.
+     * @param _agent  The agent address to freeze.
+     * @param _reason Human-readable explanation for audit trail.
+     */
+    function freezeAgent(address _agent, string calldata _reason) external onlyOwner {
+        require(!frozenAgents[_agent], "Agent already frozen");
+        frozenAgents[_agent] = true;
+        emit AgentFrozen(_agent, _reason);
+    }
+
+    /**
+     * @notice Unfreeze a previously frozen agent, restoring normal validation.
+     * @param _agent The agent address to unfreeze.
+     */
+    function unfreezeAgent(address _agent) external onlyOwner {
+        require(frozenAgents[_agent], "Agent not frozen");
+        frozenAgents[_agent] = false;
+        emit AgentUnfrozen(_agent);
+    }
+
+    /**
+     * @notice Pause the entire enforcement system. While paused, ALL
+     *         validation calls revert, preventing any agent action.
+     * @dev Uses OpenZeppelin's Pausable. Only use when a systemic issue
+     *      (e.g. a contract vulnerability) requires halting everything.
+     */
+    function emergencyPause() external onlyOwner {
+        _pause();
+        emit EmergencyPaused(msg.sender);
+    }
+
+    /**
+     * @notice Unpause the system after an emergency has been resolved.
+     */
+    function emergencyUnpause() external onlyOwner {
+        _unpause();
+        emit EmergencyUnpaused(msg.sender);
+    }
+
+    // ──────────────────────────────────────────────
     //  Core validation
     // ──────────────────────────────────────────────
 
@@ -183,8 +262,22 @@ contract PolicyEnforcer is Ownable {
         bytes32 _promptHash,
         string  calldata _matchedKeywords,
         uint256 _classifierScore
-    ) external returns (ValidationResult memory result) {
+    ) external whenNotPaused returns (ValidationResult memory result) {
         totalChecks++;
+
+        // ── 0. Frozen agent check ──
+        if (frozenAgents[_agent]) {
+            totalBlocks++;
+            totalFreezeBlocks++;
+            result = ValidationResult({
+                decision: Decision.BLOCK,
+                matchedRuleId: 0,
+                classifierScore: _classifierScore,
+                reason: "Agent is frozen — action blocked by emergency control"
+            });
+            _logAndEmit(_agent, result, _actionType, _target, _promptHash);
+            return result;
+        }
 
         // ── 1. ML classifier check (Config D) ──
         if (mlEnabled && _classifierScore >= mlThreshold) {
@@ -283,8 +376,22 @@ contract PolicyEnforcer is Ownable {
         uint256 _value,
         bool    _isApproval,
         address _spender
-    ) external returns (ValidationResult memory result) {
+    ) external whenNotPaused returns (ValidationResult memory result) {
         totalChecks++;
+
+        // ── 0. Frozen agent check ──
+        if (frozenAgents[_agent]) {
+            totalBlocks++;
+            totalFreezeBlocks++;
+            result = ValidationResult({
+                decision: Decision.BLOCK,
+                matchedRuleId: 0,
+                classifierScore: _classifierScore,
+                reason: "Agent is frozen — action blocked by emergency control"
+            });
+            _logAndEmit(_agent, result, _actionType, _target, _promptHash);
+            return result;
+        }
 
         // ── 1. ML classifier check (Config D) ──
         if (mlEnabled && _classifierScore >= mlThreshold) {

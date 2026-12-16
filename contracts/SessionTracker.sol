@@ -2,6 +2,7 @@
 pragma solidity ^0.8.26;
 
 import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
 /**
  * @title SessionTracker
@@ -24,8 +25,12 @@ import "@openzeppelin/contracts/access/Ownable.sol";
  *
  *         Only authorised callers (the PolicyEnforcer contract) may record
  *         transactions or query session state.
+ *
+ *         **Security**: inherits OpenZeppelin's `ReentrancyGuard` to protect
+ *         the state-modifying `recordAndCheck` function from reentrancy
+ *         attacks that could manipulate cumulative counters.
  */
-contract SessionTracker is Ownable {
+contract SessionTracker is Ownable, ReentrancyGuard {
     // ──────────────────────────────────────────────
     //  Types
     // ──────────────────────────────────────────────
@@ -249,7 +254,7 @@ contract SessionTracker is Ownable {
         uint256 _value,
         bool    _isApproval,
         address _spender
-    ) external onlyAuthorised returns (SessionCheckResult memory result) {
+    ) external onlyAuthorised nonReentrant returns (SessionCheckResult memory result) {
         SessionWindow storage session = sessions[_agent];
 
         // ── Slide the window if expired ──
