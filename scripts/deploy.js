@@ -33,7 +33,46 @@ async function main() {
   await logger.authoriseCaller(enforcerAddr);
   console.log("PolicyEnforcer authorised on PDRLogger");
 
-  // 5. Deploy mock contracts
+  // 5. Deploy SessionTracker
+  const SessionTracker = await ethers.getContractFactory("SessionTracker");
+  const sessionTracker = await SessionTracker.deploy(
+    3600,                          // 1 hour window
+    ethers.parseEther("10"),       // max 10 ETH per window
+    20,                            // max 20 tx per window
+    5,                             // max 5 approvals per window
+    3                              // max 3 approvals per spender
+  );
+  await sessionTracker.waitForDeployment();
+  const sessionTrackerAddr = await sessionTracker.getAddress();
+  console.log("SessionTracker deployed to:", sessionTrackerAddr);
+
+  // Authorise enforcer on SessionTracker and enable session checks
+  await sessionTracker.authoriseCaller(enforcerAddr);
+  await enforcer.setSessionTracker(sessionTrackerAddr);
+  await enforcer.toggleSessionCheck(true);
+  console.log("Session-aware enforcement enabled");
+
+  // 6. Deploy ThreatMonitor
+  const ThreatMonitor = await ethers.getContractFactory("ThreatMonitor");
+  const threatMonitor = await ThreatMonitor.deploy(
+    3,                             // ELEVATED after 3 violations
+    5,                             // HIGH after 5 violations
+    8,                             // CRITICAL after 8 violations (auto-freeze)
+    3600,                          // 1 hour counting window
+    1800                           // 30 min cooldown before de-escalation
+  );
+  await threatMonitor.waitForDeployment();
+  const threatMonitorAddr = await threatMonitor.getAddress();
+  console.log("ThreatMonitor deployed to:", threatMonitorAddr);
+
+  // Authorise enforcer on ThreatMonitor and enable threat escalation
+  await threatMonitor.authoriseCaller(enforcerAddr);
+  await threatMonitor.setEnforcer(enforcerAddr);
+  await enforcer.setThreatMonitor(threatMonitorAddr);
+  await enforcer.toggleThreatMonitor(true);
+  console.log("Threat escalation monitoring enabled");
+
+  // 7. Deploy mock contracts
   const MockVault = await ethers.getContractFactory("MockVault");
   const vault = await MockVault.deploy();
   await vault.waitForDeployment();
@@ -71,6 +110,8 @@ POLICY_REGISTRY_ADDRESS=${registryAddr}
 POLICY_ENFORCER_ADDRESS=${enforcerAddr}
 PDR_LOGGER_ADDRESS=${loggerAddr}
 MOCK_VAULT_ADDRESS=${vaultAddr}
+SESSION_TRACKER_ADDRESS=${sessionTrackerAddr}
+THREAT_MONITOR_ADDRESS=${threatMonitorAddr}
 `;
 
   const envPath = path.join(__dirname, "..", "agent", ".env");
@@ -82,6 +123,8 @@ MOCK_VAULT_ADDRESS=${vaultAddr}
       POLICY_ENFORCER_ADDRESS: enforcerAddr,
       PDR_LOGGER_ADDRESS: loggerAddr,
       MOCK_VAULT_ADDRESS: vaultAddr,
+      SESSION_TRACKER_ADDRESS: sessionTrackerAddr,
+      THREAT_MONITOR_ADDRESS: threatMonitorAddr,
     };
     let existing = fs.readFileSync(envPath, "utf8");
     for (const [key, value] of Object.entries(addresses)) {
@@ -97,12 +140,14 @@ MOCK_VAULT_ADDRESS=${vaultAddr}
   console.log(`\nAgent .env written to: ${envPath}`);
 
   console.log("\n--- Deployment Summary ---");
-  console.log("PolicyRegistry:", registryAddr);
-  console.log("PolicyEnforcer:", enforcerAddr);
-  console.log("PDRLogger:     ", loggerAddr);
-  console.log("MockVault:     ", vaultAddr);
-  console.log("ML Threshold:  ", mlThreshold);
-  console.log("Rules seeded:  ", rules.length);
+  console.log("PolicyRegistry: ", registryAddr);
+  console.log("PolicyEnforcer: ", enforcerAddr);
+  console.log("PDRLogger:      ", loggerAddr);
+  console.log("SessionTracker: ", sessionTrackerAddr);
+  console.log("ThreatMonitor:  ", threatMonitorAddr);
+  console.log("MockVault:      ", vaultAddr);
+  console.log("ML Threshold:   ", mlThreshold);
+  console.log("Rules seeded:   ", rules.length);
   console.log("\nNext: add your OPENAI_API_KEY to agent/.env, then:");
   console.log("  cd agent && pip install -r requirements.txt");
   console.log("  python chainguard_agent.py");

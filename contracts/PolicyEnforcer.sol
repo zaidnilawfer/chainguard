@@ -6,6 +6,7 @@ import "@openzeppelin/contracts/utils/Pausable.sol";
 import "./PolicyRegistry.sol";
 import "./PDRLogger.sol";
 import "./SessionTracker.sol";
+import "./ThreatMonitor.sol";
 
 /**
  * @title PolicyEnforcer
@@ -33,6 +34,11 @@ import "./SessionTracker.sol";
  *         in an emergency.  Individual agents can also be frozen without
  *         pausing the whole system — useful when a single agent is
  *         compromised but others are operating normally.
+ *
+ *         **Threat escalation**:
+ *         When enabled, every BLOCK decision is reported to the ThreatMonitor,
+ *         which tracks cumulative violations per agent and auto-freezes
+ *         persistent attackers that exceed the CRITICAL threshold.
  */
 contract PolicyEnforcer is Ownable, Pausable {
     // ──────────────────────────────────────────────
@@ -70,6 +76,12 @@ contract PolicyEnforcer is Ownable, Pausable {
 
     /// @notice Whether cumulative session checks are active (Config C toggle).
     bool    public sessionCheckEnabled;
+
+    /// @notice Reference to the automated threat escalation monitor.
+    ThreatMonitor public threatMonitor;
+
+    /// @notice Whether threat escalation reporting is active.
+    bool    public threatMonitorEnabled;
 
     /// @notice Cumulative count of all validation calls processed.
     uint256 public totalChecks;
@@ -193,6 +205,22 @@ contract PolicyEnforcer is Ownable, Pausable {
      */
     function toggleSessionCheck(bool _enabled) external onlyOwner {
         sessionCheckEnabled = _enabled;
+    }
+
+    /**
+     * @notice Set the ThreatMonitor contract address.
+     * @param _monitor Address of the deployed ThreatMonitor.
+     */
+    function setThreatMonitor(address _monitor) external onlyOwner {
+        threatMonitor = ThreatMonitor(_monitor);
+    }
+
+    /**
+     * @notice Enable or disable automated threat escalation reporting.
+     * @param _enabled `true` to report all BLOCK decisions to ThreatMonitor.
+     */
+    function toggleThreatMonitor(bool _enabled) external onlyOwner {
+        threatMonitorEnabled = _enabled;
     }
 
     // ──────────────────────────────────────────────
@@ -533,6 +561,16 @@ contract PolicyEnforcer is Ownable, Pausable {
             _result.classifierScore,
             _result.reason
         );
+
+        // Report BLOCK decisions to ThreatMonitor for escalation tracking
+        if (
+            _result.decision == Decision.BLOCK &&
+            threatMonitorEnabled &&
+            address(threatMonitor) != address(0)
+        ) {
+            // Use try/catch so ThreatMonitor issues don't block enforcement
+            try threatMonitor.recordViolation(_agent) {} catch {}
+        }
     }
 
     /**
