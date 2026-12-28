@@ -72,7 +72,29 @@ async function main() {
   await enforcer.toggleThreatMonitor(true);
   console.log("Threat escalation monitoring enabled");
 
-  // 7. Deploy mock contracts
+  // 7. Deploy AgentRegistry
+  const AgentRegistry = await ethers.getContractFactory("AgentRegistry");
+  const agentRegistry = await AgentRegistry.deploy();
+  await agentRegistry.waitForDeployment();
+  const agentRegistryAddr = await agentRegistry.getAddress();
+  console.log("AgentRegistry deployed to:", agentRegistryAddr);
+
+  // Wire AgentRegistry into PolicyEnforcer and enable identity checks
+  await enforcer.setAgentRegistry(agentRegistryAddr);
+  await enforcer.toggleAgentCheck(true);
+  console.log("Agent identity verification enabled");
+
+  // Register and activate a default agent (the deployer account)
+  await agentRegistry.registerAgent(
+    deployer.address,
+    "Default Agent",
+    deployer.address,
+    ethers.parseEther("100")  // 100 ETH per-tx cap
+  );
+  await agentRegistry.activateAgent(deployer.address);
+  console.log("Default agent registered and activated:", deployer.address);
+
+  // 8. Deploy mock contracts
   const MockVault = await ethers.getContractFactory("MockVault");
   const vault = await MockVault.deploy();
   await vault.waitForDeployment();
@@ -112,6 +134,7 @@ PDR_LOGGER_ADDRESS=${loggerAddr}
 MOCK_VAULT_ADDRESS=${vaultAddr}
 SESSION_TRACKER_ADDRESS=${sessionTrackerAddr}
 THREAT_MONITOR_ADDRESS=${threatMonitorAddr}
+AGENT_REGISTRY_ADDRESS=${agentRegistryAddr}
 `;
 
   const envPath = path.join(__dirname, "..", "agent", ".env");
@@ -125,6 +148,7 @@ THREAT_MONITOR_ADDRESS=${threatMonitorAddr}
       MOCK_VAULT_ADDRESS: vaultAddr,
       SESSION_TRACKER_ADDRESS: sessionTrackerAddr,
       THREAT_MONITOR_ADDRESS: threatMonitorAddr,
+      AGENT_REGISTRY_ADDRESS: agentRegistryAddr,
     };
     let existing = fs.readFileSync(envPath, "utf8");
     for (const [key, value] of Object.entries(addresses)) {
@@ -145,6 +169,7 @@ THREAT_MONITOR_ADDRESS=${threatMonitorAddr}
   console.log("PDRLogger:      ", loggerAddr);
   console.log("SessionTracker: ", sessionTrackerAddr);
   console.log("ThreatMonitor:  ", threatMonitorAddr);
+  console.log("AgentRegistry:  ", agentRegistryAddr);
   console.log("MockVault:      ", vaultAddr);
   console.log("ML Threshold:   ", mlThreshold);
   console.log("Rules seeded:   ", rules.length);

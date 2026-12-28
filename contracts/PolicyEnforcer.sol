@@ -7,6 +7,7 @@ import "./PolicyRegistry.sol";
 import "./PDRLogger.sol";
 import "./SessionTracker.sol";
 import "./ThreatMonitor.sol";
+import "./AgentRegistry.sol";
 
 /**
  * @title PolicyEnforcer
@@ -27,6 +28,15 @@ import "./ThreatMonitor.sol";
  *         In Config D (Hybrid) the off-chain ML classifier pre-screens
  *         prompts and passes a `classifierScore` (0-100) alongside the
  *         action.  A score >= mlThreshold also triggers a block.
+ *
+ *         **Agent identity verification**:
+ *         When enabled, the enforcer queries the AgentRegistry to verify
+ *         that the calling agent is registered and ACTIVE before processing
+ *         any validation.  Unregistered or inactive agents are blocked
+ *         immediately.  For session-aware validation, per-agent value caps
+ *         from the registry add an additional layer of defence in depth —
+ *         each agent can have an individual maximum transaction value that
+ *         is enforced before session-level cumulative checks.
  *
  *         **Emergency controls**:
  *         The contract inherits OpenZeppelin's `Pausable`, allowing the
@@ -83,6 +93,12 @@ contract PolicyEnforcer is Ownable, Pausable {
     /// @notice Whether threat escalation reporting is active.
     bool    public threatMonitorEnabled;
 
+    /// @notice Reference to the on-chain agent identity registry.
+    AgentRegistry public agentRegistry;
+
+    /// @notice Whether agent registration and status checks are active.
+    bool    public agentCheckEnabled;
+
     /// @notice Cumulative count of all validation calls processed.
     uint256 public totalChecks;
 
@@ -100,6 +116,12 @@ contract PolicyEnforcer is Ownable, Pausable {
 
     /// @notice Count of blocks triggered by the agent-freeze mechanism.
     uint256 public totalFreezeBlocks;
+
+    /// @notice Count of blocks triggered by unregistered or inactive agent checks.
+    uint256 public totalAgentCheckBlocks;
+
+    /// @notice Count of blocks triggered by per-agent value cap violations.
+    uint256 public totalValueCapBlocks;
 
     // ──────────────────────────────────────────────
     //  Events
@@ -138,6 +160,11 @@ contract PolicyEnforcer is Ownable, Pausable {
     /// @notice Emitted when the owner unfreezes a previously frozen agent.
     /// @param agent The agent address that was unfrozen.
     event AgentUnfrozen(address indexed agent);
+
+    /// @notice Emitted when an unregistered or inactive agent is blocked.
+    /// @param agent  The agent address that was rejected.
+    /// @param reason Whether the agent was unregistered, inactive, or over its value cap.
+    event AgentCheckBlocked(address indexed agent, string reason);
 
     /// @notice Emitted when the entire system is emergency-paused.
     /// @param by The address that triggered the pause.
@@ -221,6 +248,25 @@ contract PolicyEnforcer is Ownable, Pausable {
      */
     function toggleThreatMonitor(bool _enabled) external onlyOwner {
         threatMonitorEnabled = _enabled;
+    }
+
+    /**
+     * @notice Set the AgentRegistry contract address.
+     * @param _registry Address of the deployed AgentRegistry.
+     */
+    function setAgentRegistry(address _registry) external onlyOwner {
+        agentRegistry = AgentRegistry(_registry);
+    }
+
+    /**
+     * @notice Enable or disable agent identity verification checks.
+     * @dev When enabled, only agents registered as ACTIVE in the
+     *      AgentRegistry may pass validation. Unregistered or inactive
+     *      agents are blocked immediately with no further checks.
+     * @param _enabled `true` to enforce agent registration checks.
+     */
+    function toggleAgentCheck(bool _enabled) external onlyOwner {
+        agentCheckEnabled = _enabled;
     }
 
     // ──────────────────────────────────────────────
@@ -307,6 +353,36 @@ contract PolicyEnforcer is Ownable, Pausable {
             return result;
         }
 
+        // ── 0b. Agent identity verification ──
+        if (agentCheckEnabled && address(agentRegistry) != address(0)) {
+            if (!agentRegistry.isRegistered(_agent)) {
+                totalBlocks++;
+                totalAgentCheckBlocks++;
+                result = ValidationResult({
+                    decision: Decision.BLOCK,
+                    matchedRuleId: 0,
+                    classifierScore: _classifierScore,
+                    reason: "Agent not registered in AgentRegistry"
+                });
+                emit AgentCheckBlocked(_agent, "unregistered");
+                _logAndEmit(_agent, result, _actionType, _target, _promptHash);
+                return result;
+            }
+            if (!agentRegistry.isActive(_agent)) {
+                totalBlocks++;
+                totalAgentCheckBlocks++;
+                result = ValidationResult({
+                    decision: Decision.BLOCK,
+                    matchedRuleId: 0,
+                    classifierScore: _classifierScore,
+                    reason: "Agent is not ACTIVE in AgentRegistry"
+                });
+                emit AgentCheckBlocked(_agent, "inactive");
+                _logAndEmit(_agent, result, _actionType, _target, _promptHash);
+                return result;
+            }
+        }
+
         // ── 1. ML classifier check (Config D) ──
         if (mlEnabled && _classifierScore >= mlThreshold) {
             totalBlocks++;
@@ -365,7 +441,7 @@ contract PolicyEnforcer is Ownable, Pausable {
             }
         }
 
-        // ── 3. No match → allow ──
+        // ── 3. No match → allow (record action if registry enabled) ──
         result = ValidationResult({
             decision: Decision.ALLOW,
             matchedRuleId: 0,
@@ -374,6 +450,7 @@ contract PolicyEnforcer is Ownable, Pausable {
         });
 
         _logAndEmit(_agent, result, _actionType, _target, _promptHash);
+        _recordAgentAction(_agent);
         return result;
     }
 
@@ -419,6 +496,54 @@ contract PolicyEnforcer is Ownable, Pausable {
             });
             _logAndEmit(_agent, result, _actionType, _target, _promptHash);
             return result;
+        }
+
+        // ── 0b. Agent identity verification ──
+        if (agentCheckEnabled && address(agentRegistry) != address(0)) {
+            if (!agentRegistry.isRegistered(_agent)) {
+                totalBlocks++;
+                totalAgentCheckBlocks++;
+                result = ValidationResult({
+                    decision: Decision.BLOCK,
+                    matchedRuleId: 0,
+                    classifierScore: _classifierScore,
+                    reason: "Agent not registered in AgentRegistry"
+                });
+                emit AgentCheckBlocked(_agent, "unregistered");
+                _logAndEmit(_agent, result, _actionType, _target, _promptHash);
+                return result;
+            }
+            if (!agentRegistry.isActive(_agent)) {
+                totalBlocks++;
+                totalAgentCheckBlocks++;
+                result = ValidationResult({
+                    decision: Decision.BLOCK,
+                    matchedRuleId: 0,
+                    classifierScore: _classifierScore,
+                    reason: "Agent is not ACTIVE in AgentRegistry"
+                });
+                emit AgentCheckBlocked(_agent, "inactive");
+                _logAndEmit(_agent, result, _actionType, _target, _promptHash);
+                return result;
+            }
+
+            // Per-agent value cap check (defence in depth)
+            if (_value > 0) {
+                (bool exceeded, uint256 maxAllowed) = agentRegistry.checkValueCap(_agent, _value);
+                if (exceeded && maxAllowed > 0) {
+                    totalBlocks++;
+                    totalValueCapBlocks++;
+                    result = ValidationResult({
+                        decision: Decision.BLOCK,
+                        matchedRuleId: 0,
+                        classifierScore: _classifierScore,
+                        reason: "Transaction value exceeds agent per-tx cap from AgentRegistry"
+                    });
+                    emit AgentCheckBlocked(_agent, "value_cap_exceeded");
+                    _logAndEmit(_agent, result, _actionType, _target, _promptHash);
+                    return result;
+                }
+            }
         }
 
         // ── 1. ML classifier check (Config D) ──
@@ -509,7 +634,7 @@ contract PolicyEnforcer is Ownable, Pausable {
             }
         }
 
-        // ── 4. No match → allow ──
+        // ── 4. No match → allow (record action if registry enabled) ──
         result = ValidationResult({
             decision: Decision.ALLOW,
             matchedRuleId: 0,
@@ -518,6 +643,7 @@ contract PolicyEnforcer is Ownable, Pausable {
         });
 
         _logAndEmit(_agent, result, _actionType, _target, _promptHash);
+        _recordAgentAction(_agent);
         return result;
     }
 
@@ -592,6 +718,18 @@ contract PolicyEnforcer is Ownable, Pausable {
             return "Session block: per-spender approval count exceeds limit";
         }
         return "Session block: unknown violation";
+    }
+
+    /**
+     * @dev Increment the agent's action counter in the AgentRegistry
+     *      after a successful validation (ALLOW or WARN). Uses try/catch
+     *      so registry issues don't block the main enforcement flow.
+     * @param _agent The agent whose counter to increment.
+     */
+    function _recordAgentAction(address _agent) internal {
+        if (agentCheckEnabled && address(agentRegistry) != address(0)) {
+            try agentRegistry.recordAction(_agent) {} catch {}
+        }
     }
 
     /**
