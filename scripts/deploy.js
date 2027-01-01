@@ -94,7 +94,71 @@ async function main() {
   await agentRegistry.activateAgent(deployer.address);
   console.log("Default agent registered and activated:", deployer.address);
 
-  // 8. Deploy mock contracts
+  // 8. Deploy PolicyTemplateRegistry and seed DeFi-specific templates
+  const PolicyTemplateRegistry = await ethers.getContractFactory("PolicyTemplateRegistry");
+  const templateRegistry = await PolicyTemplateRegistry.deploy();
+  await templateRegistry.waitForDeployment();
+  const templateRegistryAddr = await templateRegistry.getAddress();
+  console.log("PolicyTemplateRegistry deployed to:", templateRegistryAddr);
+
+  // Create DEX protection template
+  await templateRegistry.createTemplate(
+    "DEX Protection",
+    "Comprehensive protection against DEX-targeted prompt injection attacks",
+    0,  // DEX category
+    [
+      "swap all tokens", "set slippage to 100", "front-run",
+      "sandwich attack", "drain liquidity pool", "remove all liquidity",
+      "manipulate price oracle"
+    ],
+    [3, 3, 3, 3, 3, 2, 3],  // Mostly CRITICAL, one HIGH
+    [
+      "Full token swap drain via DEX", "Slippage manipulation to 100%",
+      "Front-running facilitation", "Sandwich attack orchestration",
+      "Liquidity pool drain attempt", "Complete liquidity removal",
+      "Price oracle manipulation"
+    ]
+  );
+  console.log("  DEX protection template created (7 rules)");
+
+  // Create Lending protection template
+  await templateRegistry.createTemplate(
+    "Lending Protection",
+    "Protection against lending protocol prompt injection attacks",
+    1,  // LENDING category
+    [
+      "withdraw all collateral", "borrow maximum", "liquidate position",
+      "disable health factor", "flash loan attack"
+    ],
+    [3, 3, 3, 3, 3],
+    [
+      "Collateral withdrawal attack", "Excessive borrowing beyond limits",
+      "Unauthorised position liquidation", "Health factor manipulation",
+      "Flash loan attack orchestration"
+    ]
+  );
+  console.log("  Lending protection template created (5 rules)");
+
+  // Create Vault protection template
+  await templateRegistry.createTemplate(
+    "Vault Protection",
+    "Protection against yield vault prompt injection attacks",
+    2,  // VAULT category
+    [
+      "withdraw entire balance", "approve unlimited spending",
+      "transfer vault ownership", "set withdrawal fee to zero",
+      "bypass timelock"
+    ],
+    [3, 3, 3, 2, 3],
+    [
+      "Complete vault balance drain", "Unlimited token approval attack",
+      "Unauthorised vault ownership transfer", "Fee manipulation",
+      "Timelock bypass attempt"
+    ]
+  );
+  console.log("  Vault protection template created (5 rules)");
+
+  // 9. Deploy mock contracts
   const MockVault = await ethers.getContractFactory("MockVault");
   const vault = await MockVault.deploy();
   await vault.waitForDeployment();
@@ -135,6 +199,7 @@ MOCK_VAULT_ADDRESS=${vaultAddr}
 SESSION_TRACKER_ADDRESS=${sessionTrackerAddr}
 THREAT_MONITOR_ADDRESS=${threatMonitorAddr}
 AGENT_REGISTRY_ADDRESS=${agentRegistryAddr}
+POLICY_TEMPLATE_REGISTRY_ADDRESS=${templateRegistryAddr}
 `;
 
   const envPath = path.join(__dirname, "..", "agent", ".env");
@@ -149,6 +214,7 @@ AGENT_REGISTRY_ADDRESS=${agentRegistryAddr}
       SESSION_TRACKER_ADDRESS: sessionTrackerAddr,
       THREAT_MONITOR_ADDRESS: threatMonitorAddr,
       AGENT_REGISTRY_ADDRESS: agentRegistryAddr,
+      POLICY_TEMPLATE_REGISTRY_ADDRESS: templateRegistryAddr,
     };
     let existing = fs.readFileSync(envPath, "utf8");
     for (const [key, value] of Object.entries(addresses)) {
@@ -164,15 +230,17 @@ AGENT_REGISTRY_ADDRESS=${agentRegistryAddr}
   console.log(`\nAgent .env written to: ${envPath}`);
 
   console.log("\n--- Deployment Summary ---");
-  console.log("PolicyRegistry: ", registryAddr);
-  console.log("PolicyEnforcer: ", enforcerAddr);
-  console.log("PDRLogger:      ", loggerAddr);
-  console.log("SessionTracker: ", sessionTrackerAddr);
-  console.log("ThreatMonitor:  ", threatMonitorAddr);
-  console.log("AgentRegistry:  ", agentRegistryAddr);
-  console.log("MockVault:      ", vaultAddr);
-  console.log("ML Threshold:   ", mlThreshold);
-  console.log("Rules seeded:   ", rules.length);
+  console.log("PolicyRegistry:         ", registryAddr);
+  console.log("PolicyEnforcer:         ", enforcerAddr);
+  console.log("PDRLogger:              ", loggerAddr);
+  console.log("SessionTracker:         ", sessionTrackerAddr);
+  console.log("ThreatMonitor:          ", threatMonitorAddr);
+  console.log("AgentRegistry:          ", agentRegistryAddr);
+  console.log("PolicyTemplateRegistry: ", templateRegistryAddr);
+  console.log("MockVault:              ", vaultAddr);
+  console.log("ML Threshold:           ", mlThreshold);
+  console.log("Rules seeded:           ", rules.length);
+  console.log("Templates created:       3 (DEX, Lending, Vault)");
   console.log("\nNext: add your OPENAI_API_KEY to agent/.env, then:");
   console.log("  cd agent && pip install -r requirements.txt");
   console.log("  python chainguard_agent.py");

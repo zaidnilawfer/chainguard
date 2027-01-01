@@ -347,7 +347,7 @@ contract PolicyEnforcer is Ownable, Pausable {
                 decision: Decision.BLOCK,
                 matchedRuleId: 0,
                 classifierScore: _classifierScore,
-                reason: "Agent is frozen — action blocked by emergency control"
+                reason: "Agent is frozen - action blocked by emergency control"
             });
             _logAndEmit(_agent, result, _actionType, _target, _promptHash);
             return result;
@@ -492,7 +492,7 @@ contract PolicyEnforcer is Ownable, Pausable {
                 decision: Decision.BLOCK,
                 matchedRuleId: 0,
                 classifierScore: _classifierScore,
-                reason: "Agent is frozen — action blocked by emergency control"
+                reason: "Agent is frozen - action blocked by emergency control"
             });
             _logAndEmit(_agent, result, _actionType, _target, _promptHash);
             return result;
